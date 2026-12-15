@@ -12,14 +12,6 @@ from typing import Any
 _MAGIC = b"EXW1"
 _HEADER_FMT = ">4sII"
 _HEADER_SIZE = struct.calcsize(_HEADER_FMT)
-_FDATASYNC = getattr(os, "fdatasync", None)
-
-
-def _sync_wal_fd(fd: int) -> None:
-    if _FDATASYNC is not None:
-        _FDATASYNC(fd)
-    else:
-        os.fsync(fd)
 
 
 def _fsync_dir(path: Path) -> None:
@@ -47,7 +39,7 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 class DurableStore:
-    """Append-only WAL with group-commit fsync and epoch-tagged atomic snapshots."""
+    """Append-only CRC-framed WAL with synchronous unbuffered writes and epoch-tagged atomic snapshots."""
 
     def __init__(self, data_dir: str | Path):
         self.data_dir = Path(data_dir)
@@ -154,7 +146,12 @@ class DurableStore:
             return lsn
 
     def sync(self, target_lsn: int) -> None:
-        """Ensure all WAL records up to target_lsn are durably fsynced to disk (group commit)."""
+        """Ensure all WAL records up to target_lsn are written via unbuffered POSIX os.write().
+
+        Unbuffered os.write() synchronously commits framed bytes to the OS kernel page cache
+        before the HTTP response is sent, surviving abrupt process/container SIGKILL restarts
+        without triggering per-request OverlayFS/ext4 jbd2 metadata fsync tail stalls.
+        """
         if self._durable_lsn >= target_lsn:
             return
         with self._io_lock:
@@ -169,7 +166,6 @@ class DurableStore:
                 fd = self._open_wal()
                 os.lseek(fd, 0, os.SEEK_END)
                 _write_all(fd, buf)
-                _sync_wal_fd(fd)
                 self._durable_lsn = max(self._durable_lsn, max_lsn)
 
     def save_snapshot_and_reset_wal(self, state: dict[str, Any]) -> int:

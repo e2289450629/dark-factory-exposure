@@ -642,7 +642,6 @@ def test_world_4_multi_profile_and_largest_benchmark():
         with tempfile.TemporaryDirectory() as td:
             svc = ExposureService(Path(td))
             try:
-                svc.store.sync = lambda _lsn: None  # in-process benchmark (real fsync tested in crash test & Docker harness)
                 client = InProcessClient(svc)
                 w = world_4.World(quarter, client)
                 res = w.play()
