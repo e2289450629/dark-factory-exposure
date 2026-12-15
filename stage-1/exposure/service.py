@@ -1,0 +1,982 @@
+"""Core Exposure Stage 1 domain service with exact precedence, concurrency safety, and crash durability."""
+from __future__ import annotations
+
+import bisect
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .errors import ApiError, conflict, forbidden, not_found, unauthenticated
+from .planner import compute_plan
+from .storage import DurableStore
+from .validation import (
+    canonical_json,
+    parse_json_object,
+    validate_advisory,
+    validate_change,
+    validate_exploited,
+    validate_export_document,
+    validate_exposures_query,
+    validate_idempotency_key,
+    validate_plan,
+    validate_release,
+    validate_reset,
+    validate_scan,
+    validate_token_rotation,
+)
+from .versions import (
+    VersionTuple,
+    compile_ranges,
+    exposure_weight,
+    fix_by_day,
+    parse_version,
+    version_in_compiled_ranges,
+)
+
+
+@dataclass(frozen=True)
+class Caller:
+    kind: str  # "feed", "scanner", "ops", "team"
+    caller_id: str  # "feed", "scanner", "ops", or "team:<team_id>"
+    team_id: str | None = None
+
+
+def _caller_from_id(caller_id: str) -> Caller:
+    if caller_id in ("feed", "scanner", "ops"):
+        return Caller(kind=caller_id, caller_id=caller_id, team_id=None)
+    if caller_id.startswith("team:"):
+        return Caller(kind="team", caller_id=caller_id, team_id=caller_id[5:])
+    raise ValueError(f"invalid caller_id: {caller_id}")
+
+
+class ExposureService:
+    """Thread-safe, crash-durable Stage 1 Exposure service."""
+
+    def __init__(self, data_dir: str | Path):
+        self.store = DurableStore(data_dir)
+        self._lock = threading.Lock()
+        self._init_empty_state()
+        self._recover()
+
+    def close(self) -> None:
+        self.store.close()
+
+    def _init_empty_state(self) -> None:
+        self.initialized: bool = False
+        self.highest_accepted_day: int = 0
+        self.teams: set[str] = set()
+        self.deployments: dict[str, dict[str, Any]] = {}
+        self.active_tokens: dict[str, Caller] = {}
+        self.caller_to_token: dict[str, str] = {}
+        self.used_tokens: set[str] = set()
+        # releases: (package, version) -> day
+        self.releases: dict[tuple[str, str], int] = {}
+        # sorted_releases_by_pkg: package -> sorted list of (VersionTuple, version_str)
+        self.sorted_releases_by_pkg: dict[str, list[tuple[VersionTuple, str]]] = {}
+        # advisories: advisory_id -> dict
+        self.advisories: dict[str, dict[str, Any]] = {}
+        self.adv_by_pkg: dict[str, list[str]] = {}
+        # exposures_by_dep: deployment_id -> {advisory_id -> exposure dict}
+        self.exposures_by_dep: dict[str, dict[str, dict[str, Any]]] = {}
+        # deps_by_pkg: package -> set of deployment_ids currently running package
+        self.deps_by_pkg: dict[str, set[str]] = {}
+        # plans: day -> plan dict
+        self.plans: dict[int, dict[str, Any]] = {}
+        # idempotency: (caller_id, key) -> {path, canonical_body, status, response}
+        self.idempotency: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _recover(self) -> None:
+        snapshot, records = self.store.load()
+        if snapshot is not None:
+            self._load_state_dict(snapshot)
+        for rec in records:
+            op = rec["op"]
+            data = rec["data"]
+            if op == "idem_only":
+                self._record_idem(data["idem"])
+            elif op == "release":
+                self._apply_release(data["body"])
+                self._record_idem(data["idem"])
+            elif op == "advisory":
+                self._apply_advisory(data["body"])
+                self._record_idem(data["idem"])
+            elif op == "exploited":
+                self._apply_exploited(data["advisory_id"], data["day"])
+                self._record_idem(data["idem"])
+            elif op == "scan":
+                self._apply_scan(data["deployment_id"], data["body"])
+                self._record_idem(data["idem"])
+            elif op == "change":
+                self._apply_change(data["deployment_id"], data["body"])
+                self._record_idem(data["idem"])
+            elif op == "token":
+                self._apply_token_rotation(data["body"])
+                self._record_idem(data["idem"])
+            elif op == "plan":
+                self._apply_plan(data["plan"])
+                self._record_idem(data["idem"])
+
+    def _record_idem(self, idem: dict[str, Any]) -> None:
+        self.idempotency[(idem["caller_id"], idem["key"])] = {
+            "path": idem["path"],
+            "canonical_body": idem["canonical_body"],
+            "status": idem["status"],
+            "response": idem["response"],
+        }
+
+    # ------------------------------------------------------------------
+    # Authentication & Authorization (Steps 1 & 2)
+    # ------------------------------------------------------------------
+
+    def _authenticate(self, auth_headers: list[str]) -> Caller:
+        if len(auth_headers) != 1:
+            raise unauthenticated("missing or invalid Authorization header")
+        header = auth_headers[0]
+        parts = header.split(" ", 1)
+        if len(parts) != 2 or parts[0] != "Bearer" or not parts[1]:
+            raise unauthenticated("Authorization header must be 'Bearer <token>'")
+        caller = self.active_tokens.get(parts[1])
+        if caller is None:
+            raise unauthenticated("unknown or revoked token")
+        return caller
+
+    def _require_role(self, caller: Caller, allowed_kinds: set[str]) -> None:
+        if caller.kind not in allowed_kinds:
+            raise forbidden(f"caller role '{caller.kind}' cannot access this endpoint")
+
+    # ------------------------------------------------------------------
+    # Idempotency Helpers (Step 5)
+    # ------------------------------------------------------------------
+
+    def _check_idempotency(
+        self, caller: Caller, key: str, path: str, cbody: str
+    ) -> tuple[int, dict[str, Any]] | None:
+        existing = self.idempotency.get((caller.caller_id, key))
+        if existing is None:
+            return None
+        if existing["path"] != path or existing["canonical_body"] != cbody:
+            raise conflict("idempotency_key_reuse", "Idempotency-Key reused with different path or body")
+        return existing["status"], existing["response"]
+
+    def _store_refusal_and_enqueue(
+        self, caller: Caller, key: str, path: str, cbody: str, err: ApiError
+    ) -> tuple[int, dict[str, Any], int]:
+        resp = err.to_dict()
+        idem = {
+            "caller_id": caller.caller_id,
+            "key": key,
+            "path": path,
+            "canonical_body": cbody,
+            "status": err.status,
+            "response": resp,
+        }
+        self._record_idem(idem)
+        lsn = self.store.enqueue_wal("idem_only", {"idem": idem})
+        return err.status, resp, lsn
+
+    # ------------------------------------------------------------------
+    # Views
+    # ------------------------------------------------------------------
+
+    def _deployment_view(self, dep: dict[str, Any]) -> dict[str, Any]:
+        pkgs = [{"package": p, "version": v} for p, v in sorted(dep["packages"].items())]
+        return {
+            "deployment_id": dep["deployment_id"],
+            "team_id": dep["team_id"],
+            "criticality": dep["criticality"],
+            "windows": list(dep["windows"]),
+            "packages": pkgs,
+            "last_scan_day": dep["last_scan_day"],
+        }
+
+    def _advisory_view(self, adv: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "advisory_id": adv["advisory_id"],
+            "package": adv["package"],
+            "ranges": [dict(r) for r in adv["ranges"]],
+            "severity": adv["severity"],
+            "likelihood": adv["likelihood"],
+            "published_day": adv["published_day"],
+            "exploited_day": adv["exploited_day"],
+        }
+
+    # ------------------------------------------------------------------
+    # State Mutation Applicators (used live & during WAL replay)
+    # ------------------------------------------------------------------
+
+    def _apply_release(self, body: dict[str, Any]) -> dict[str, Any]:
+        pkg = body["package"]
+        ver = body["version"]
+        day = body["day"]
+        self.releases[(pkg, ver)] = day
+        v_tuple = parse_version(ver)
+        rels = self.sorted_releases_by_pkg.setdefault(pkg, [])
+        bisect.insort(rels, (v_tuple, ver))
+        if day > self.highest_accepted_day:
+            self.highest_accepted_day = day
+        return {"release": {"package": pkg, "version": ver, "day": day}}
+
+    def _apply_advisory(self, body: dict[str, Any]) -> dict[str, Any]:
+        aid = body["advisory_id"]
+        pkg = body["package"]
+        ranges = [dict(r) for r in body["ranges"]]
+        compiled = compile_ranges(ranges)
+        sev = body["severity"]
+        lik = body["likelihood"]
+        day = body["day"]
+
+        adv = {
+            "advisory_id": aid,
+            "package": pkg,
+            "ranges": ranges,
+            "compiled_ranges": compiled,
+            "severity": sev,
+            "likelihood": lik,
+            "published_day": day,
+            "exploited_day": None,
+        }
+        self.advisories[aid] = adv
+        self.adv_by_pkg.setdefault(pkg, []).append(aid)
+
+        fby = fix_by_day(day, sev)
+        for dep_id in self.deps_by_pkg.get(pkg, ()):
+            dep = self.deployments[dep_id]
+            ver = dep["packages"][pkg]
+            if version_in_compiled_ranges(parse_version(ver), compiled):
+                self.exposures_by_dep[dep_id][aid] = {
+                    "deployment_id": dep_id,
+                    "advisory_id": aid,
+                    "package": pkg,
+                    "version": ver,
+                    "opened_day": day,
+                    "fix_by": fby,
+                }
+
+        if day > self.highest_accepted_day:
+            self.highest_accepted_day = day
+        return {"advisory": self._advisory_view(adv)}
+
+    def _apply_exploited(self, advisory_id: str, day: int) -> dict[str, Any]:
+        adv = self.advisories[advisory_id]
+        adv["exploited_day"] = day
+        if day > self.highest_accepted_day:
+            self.highest_accepted_day = day
+        return {"advisory": self._advisory_view(adv)}
+
+    def _apply_scan(self, deployment_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        dep = self.deployments[deployment_id]
+        day = body["day"]
+        new_pkgs = {item["package"]: item["version"] for item in body["packages"]}
+
+        # Update deps_by_pkg reverse index
+        old_pkgs = dep["packages"]
+        for p in old_pkgs:
+            if p not in new_pkgs:
+                s = self.deps_by_pkg.get(p)
+                if s is not None:
+                    s.discard(deployment_id)
+        for p in new_pkgs:
+            if p not in old_pkgs:
+                self.deps_by_pkg.setdefault(p, set()).add(deployment_id)
+
+        dep["packages"] = new_pkgs
+        dep["last_scan_day"] = day
+
+        # Reconcile exposures for this deployment (spec §1 rule 2 & §9)
+        holding: dict[str, tuple[str, str]] = {}
+        for pkg, ver in new_pkgs.items():
+            aids = self.adv_by_pkg.get(pkg)
+            if not aids:
+                continue
+            v_tuple = parse_version(ver)
+            for aid in aids:
+                adv = self.advisories[aid]
+                if version_in_compiled_ranges(v_tuple, adv["compiled_ranges"]):
+                    holding[aid] = (pkg, ver)
+
+        held = self.exposures_by_dep[deployment_id]
+        for aid in [a for a in held if a not in holding]:
+            del held[aid]
+        for aid, (pkg, ver) in holding.items():
+            if aid in held:
+                # Exposure continues holding: update version only; opened_day & fix_by NEVER change.
+                held[aid]["version"] = ver
+            else:
+                adv = self.advisories[aid]
+                held[aid] = {
+                    "deployment_id": deployment_id,
+                    "advisory_id": aid,
+                    "package": pkg,
+                    "version": ver,
+                    "opened_day": day,
+                    "fix_by": fix_by_day(day, adv["severity"]),
+                }
+
+        if day > self.highest_accepted_day:
+            self.highest_accepted_day = day
+        return {"deployment": self._deployment_view(dep)}
+
+    def _apply_change(self, deployment_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        dep = self.deployments[deployment_id]
+        day = body["day"]
+        if "criticality" in body:
+            dep["criticality"] = body["criticality"]
+        if "windows" in body:
+            dep["windows"] = list(body["windows"])
+            dep["windows_set"] = set(body["windows"])
+        if day > self.highest_accepted_day:
+            self.highest_accepted_day = day
+        return {"deployment": self._deployment_view(dep)}
+
+    def _apply_token_rotation(self, body: dict[str, Any]) -> dict[str, Any]:
+        new_tok = body["token"]
+        day = body["day"]
+        if "role" in body:
+            role = body["role"]
+            caller_id = role
+            resp = {"token": {"role": role, "day": day}}
+        else:
+            team_id = body["team_id"]
+            caller_id = f"team:{team_id}"
+            resp = {"token": {"team_id": team_id, "day": day}}
+
+        old_tok = self.caller_to_token.pop(caller_id, None)
+        if old_tok is not None:
+            self.active_tokens.pop(old_tok, None)
+
+        caller = _caller_from_id(caller_id)
+        self.active_tokens[new_tok] = caller
+        self.caller_to_token[caller_id] = new_tok
+        self.used_tokens.add(new_tok)
+
+        if day > self.highest_accepted_day:
+            self.highest_accepted_day = day
+        return resp
+
+    def _apply_plan(self, plan_obj: dict[str, Any]) -> dict[str, Any]:
+        day = plan_obj["day"]
+        self.plans[day] = {
+            "day": day,
+            "slots": plan_obj["slots"],
+            "upgrades": [dict(u) for u in plan_obj["upgrades"]],
+        }
+        if day > self.highest_accepted_day:
+            self.highest_accepted_day = day
+        return {"plan": self.plans[day]}
+
+    # ------------------------------------------------------------------
+    # State Serialization & Replacement (Reset / Export / Import)
+    # ------------------------------------------------------------------
+
+    def _export_state_dict(self) -> dict[str, Any]:
+        return {
+            "format": "exposure-state",
+            "version": 1,
+            "initialized": self.initialized,
+            "highest_accepted_day": self.highest_accepted_day,
+            "teams": sorted(self.teams),
+            "deployments": [
+                {
+                    "deployment_id": dep["deployment_id"],
+                    "team_id": dep["team_id"],
+                    "criticality": dep["criticality"],
+                    "windows": list(dep["windows"]),
+                    "packages": dict(sorted(dep["packages"].items())),
+                    "last_scan_day": dep["last_scan_day"],
+                }
+                for _, dep in sorted(self.deployments.items())
+            ],
+            "active_tokens": {tok: c.caller_id for tok, c in sorted(self.active_tokens.items())},
+            "used_tokens": sorted(self.used_tokens),
+            "releases": [
+                {"package": pkg, "version": ver, "day": day}
+                for (pkg, ver), day in sorted(self.releases.items())
+            ],
+            "advisories": [
+                self._advisory_view(adv) for _, adv in sorted(self.advisories.items())
+            ],
+            "exposures": [
+                {
+                    "deployment_id": exp["deployment_id"],
+                    "advisory_id": exp["advisory_id"],
+                    "package": exp["package"],
+                    "version": exp["version"],
+                    "opened_day": exp["opened_day"],
+                    "fix_by": exp["fix_by"],
+                }
+                for dep_id in sorted(self.exposures_by_dep)
+                for aid, exp in sorted(self.exposures_by_dep[dep_id].items())
+            ],
+            "plans": [
+                {
+                    "day": p["day"],
+                    "slots": p["slots"],
+                    "upgrades": [dict(u) for u in p["upgrades"]],
+                }
+                for _, p in sorted(self.plans.items())
+            ],
+            "idempotency": [
+                {
+                    "caller_id": cid,
+                    "key": key,
+                    "path": rec["path"],
+                    "canonical_body": rec["canonical_body"],
+                    "status": rec["status"],
+                    "response": rec["response"],
+                }
+                for (cid, key), rec in sorted(self.idempotency.items())
+            ],
+        }
+
+    def _load_state_dict(self, state: dict[str, Any]) -> None:
+        self._init_empty_state()
+        self.initialized = bool(state["initialized"])
+        self.highest_accepted_day = int(state["highest_accepted_day"])
+        self.teams = set(state["teams"])
+
+        for rel in state["releases"]:
+            pkg, ver, day = rel["package"], rel["version"], rel["day"]
+            self.releases[(pkg, ver)] = day
+            self.sorted_releases_by_pkg.setdefault(pkg, []).append((parse_version(ver), ver))
+        for rels in self.sorted_releases_by_pkg.values():
+            rels.sort()
+
+        for dep in state["deployments"]:
+            did = dep["deployment_id"]
+            pkgs = dict(dep["packages"])
+            self.deployments[did] = {
+                "deployment_id": did,
+                "team_id": dep["team_id"],
+                "criticality": dep["criticality"],
+                "windows": list(dep["windows"]),
+                "windows_set": set(dep["windows"]),
+                "packages": pkgs,
+                "last_scan_day": dep["last_scan_day"],
+            }
+            self.exposures_by_dep[did] = {}
+            for pkg in pkgs:
+                self.deps_by_pkg.setdefault(pkg, set()).add(did)
+
+        self.used_tokens = set(state["used_tokens"])
+        for tok, caller_id in state["active_tokens"].items():
+            caller = _caller_from_id(caller_id)
+            self.active_tokens[tok] = caller
+            self.caller_to_token[caller_id] = tok
+
+        for adv in state["advisories"]:
+            aid = adv["advisory_id"]
+            ranges = [dict(r) for r in adv["ranges"]]
+            self.advisories[aid] = {
+                "advisory_id": aid,
+                "package": adv["package"],
+                "ranges": ranges,
+                "compiled_ranges": compile_ranges(ranges),
+                "severity": adv["severity"],
+                "likelihood": adv["likelihood"],
+                "published_day": adv["published_day"],
+                "exploited_day": adv["exploited_day"],
+            }
+            self.adv_by_pkg.setdefault(adv["package"], []).append(aid)
+
+        for exp in state["exposures"]:
+            did = exp["deployment_id"]
+            aid = exp["advisory_id"]
+            self.exposures_by_dep[did][aid] = {
+                "deployment_id": did,
+                "advisory_id": aid,
+                "package": exp["package"],
+                "version": exp["version"],
+                "opened_day": exp["opened_day"],
+                "fix_by": exp["fix_by"],
+            }
+
+        for p in state["plans"]:
+            self.plans[p["day"]] = {
+                "day": p["day"],
+                "slots": p["slots"],
+                "upgrades": [dict(u) for u in p["upgrades"]],
+            }
+
+        for item in state["idempotency"]:
+            self._record_idem(item)
+
+    # ------------------------------------------------------------------
+    # Public HTTP Endpoint Handlers
+    # ------------------------------------------------------------------
+
+    def handle_health(self) -> tuple[int, dict[str, Any]]:
+        return 200, {"status": "ok"}
+
+    def handle_reset(self, raw_body: bytes) -> tuple[int, dict[str, Any] | None]:
+        parsed = parse_json_object(raw_body)
+        validated = validate_reset(parsed)
+        with self._lock:
+            self._init_empty_state()
+            self.initialized = True
+            self.highest_accepted_day = 0
+
+            # Register system tokens
+            for role, tok_key in (("feed", "feed_token"), ("scanner", "scanner_token"), ("ops", "ops_token")):
+                tok = validated[tok_key]
+                caller = _caller_from_id(role)
+                self.active_tokens[tok] = caller
+                self.caller_to_token[role] = tok
+                self.used_tokens.add(tok)
+
+            # Register teams
+            for t in validated["teams"]:
+                tid = t["team_id"]
+                tok = t["token"]
+                self.teams.add(tid)
+                cid = f"team:{tid}"
+                caller = _caller_from_id(cid)
+                self.active_tokens[tok] = caller
+                self.caller_to_token[cid] = tok
+                self.used_tokens.add(tok)
+
+            # Register deployments
+            for d in validated["deployments"]:
+                did = d["deployment_id"]
+                self.deployments[did] = {
+                    "deployment_id": did,
+                    "team_id": d["team_id"],
+                    "criticality": d["criticality"],
+                    "windows": list(d["windows"]),
+                    "windows_set": set(d["windows"]),
+                    "packages": {},
+                    "last_scan_day": None,
+                }
+                self.exposures_by_dep[did] = {}
+
+            self.store.save_snapshot_and_reset_wal(self._export_state_dict())
+        return 204, None
+
+    def handle_export(self) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            doc = self._export_state_dict()
+            lsn = self.store.current_lsn
+        self.store.sync(lsn)
+        return 200, doc
+
+    def handle_import(self, raw_body: bytes) -> tuple[int, dict[str, Any] | None]:
+        parsed = parse_json_object(raw_body)
+        validated = validate_export_document(parsed)
+        with self._lock:
+            self._load_state_dict(validated)
+            self.store.save_snapshot_and_reset_wal(self._export_state_dict())
+        return 204, None
+
+    def handle_post_tokens(
+        self, auth_headers: list[str], idem_headers: list[str], raw_body: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            caller = self._authenticate(auth_headers)
+            self._require_role(caller, {"ops"})
+            key = validate_idempotency_key(idem_headers)
+            parsed = parse_json_object(raw_body)
+            body = validate_token_rotation(parsed)
+            cbody = canonical_json(body)
+
+            replay = self._check_idempotency(caller, key, "/tokens", cbody)
+            if replay is not None:
+                status, resp = replay
+                lsn = self.store.current_lsn
+            elif body["day"] < self.highest_accepted_day:
+                err = conflict("stale_time", f"day {body['day']} is earlier than highest accepted day {self.highest_accepted_day}")
+                status, resp, lsn = self._store_refusal_and_enqueue(caller, key, "/tokens", cbody, err)
+            elif "team_id" in body and body["team_id"] not in self.teams:
+                err = not_found(f"unknown team_id: {body['team_id']}")
+                status, resp, lsn = self._store_refusal_and_enqueue(caller, key, "/tokens", cbody, err)
+            elif body["token"] in self.used_tokens:
+                err = conflict("token_taken", "token is already held or has been held")
+                status, resp, lsn = self._store_refusal_and_enqueue(caller, key, "/tokens", cbody, err)
+            else:
+                resp = self._apply_token_rotation(body)
+                status = 200
+                idem = {
+                    "caller_id": caller.caller_id,
+                    "key": key,
+                    "path": "/tokens",
+                    "canonical_body": cbody,
+                    "status": status,
+                    "response": resp,
+                }
+                self._record_idem(idem)
+                lsn = self.store.enqueue_wal("token", {"body": body, "idem": idem})
+        self.store.sync(lsn)
+        return status, resp
+
+    def handle_post_releases(
+        self, auth_headers: list[str], idem_headers: list[str], raw_body: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            caller = self._authenticate(auth_headers)
+            self._require_role(caller, {"feed"})
+            key = validate_idempotency_key(idem_headers)
+            parsed = parse_json_object(raw_body)
+            body = validate_release(parsed)
+            cbody = canonical_json(body)
+
+            replay = self._check_idempotency(caller, key, "/releases", cbody)
+            if replay is not None:
+                status, resp = replay
+                lsn = self.store.current_lsn
+            elif body["day"] < self.highest_accepted_day:
+                err = conflict("stale_time", f"day {body['day']} is earlier than highest accepted day {self.highest_accepted_day}")
+                status, resp, lsn = self._store_refusal_and_enqueue(caller, key, "/releases", cbody, err)
+            elif (body["package"], body["version"]) in self.releases:
+                err = conflict("already_released", f"{body['package']} {body['version']} is already released")
+                status, resp, lsn = self._store_refusal_and_enqueue(caller, key, "/releases", cbody, err)
+            else:
+                resp = self._apply_release(body)
+                status = 201
+                idem = {
+                    "caller_id": caller.caller_id,
+                    "key": key,
+                    "path": "/releases",
+                    "canonical_body": cbody,
+                    "status": status,
+                    "response": resp,
+                }
+                self._record_idem(idem)
+                lsn = self.store.enqueue_wal("release", {"body": body, "idem": idem})
+        self.store.sync(lsn)
+        return status, resp
+
+    def handle_post_advisories(
+        self, auth_headers: list[str], idem_headers: list[str], raw_body: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            caller = self._authenticate(auth_headers)
+            self._require_role(caller, {"feed"})
+            key = validate_idempotency_key(idem_headers)
+            parsed = parse_json_object(raw_body)
+            body = validate_advisory(parsed)
+            cbody = canonical_json(body)
+
+            replay = self._check_idempotency(caller, key, "/advisories", cbody)
+            if replay is not None:
+                status, resp = replay
+                lsn = self.store.current_lsn
+            elif body["day"] < self.highest_accepted_day:
+                err = conflict("stale_time", f"day {body['day']} is earlier than highest accepted day {self.highest_accepted_day}")
+                status, resp, lsn = self._store_refusal_and_enqueue(caller, key, "/advisories", cbody, err)
+            elif body["advisory_id"] in self.advisories:
+                err = conflict("already_exists", f"advisory {body['advisory_id']} already exists")
+                status, resp, lsn = self._store_refusal_and_enqueue(caller, key, "/advisories", cbody, err)
+            else:
+                resp = self._apply_advisory(body)
+                status = 201
+                idem = {
+                    "caller_id": caller.caller_id,
+                    "key": key,
+                    "path": "/advisories",
+                    "canonical_body": cbody,
+                    "status": status,
+                    "response": resp,
+                }
+                self._record_idem(idem)
+                lsn = self.store.enqueue_wal("advisory", {"body": body, "idem": idem})
+        self.store.sync(lsn)
+        return status, resp
+
+    def handle_post_advisory_exploited(
+        self, advisory_id: str, auth_headers: list[str], idem_headers: list[str], raw_body: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        path = f"/advisories/{advisory_id}/exploited"
+        with self._lock:
+            caller = self._authenticate(auth_headers)
+            self._require_role(caller, {"feed"})
+            if advisory_id not in self.advisories:
+                raise not_found(f"unknown advisory_id: {advisory_id}")
+            key = validate_idempotency_key(idem_headers)
+            parsed = parse_json_object(raw_body)
+            body = validate_exploited(parsed)
+            cbody = canonical_json(body)
+
+            replay = self._check_idempotency(caller, key, path, cbody)
+            if replay is not None:
+                status, resp = replay
+                lsn = self.store.current_lsn
+            elif body["day"] < self.highest_accepted_day:
+                err = conflict("stale_time", f"day {body['day']} is earlier than highest accepted day {self.highest_accepted_day}")
+                status, resp, lsn = self._store_refusal_and_enqueue(caller, key, path, cbody, err)
+            elif self.advisories[advisory_id]["exploited_day"] is not None:
+                err = conflict("already_exploited", f"advisory {advisory_id} is already flagged exploited")
+                status, resp, lsn = self._store_refusal_and_enqueue(caller, key, path, cbody, err)
+            else:
+                resp = self._apply_exploited(advisory_id, body["day"])
+                status = 200
+                idem = {
+                    "caller_id": caller.caller_id,
+                    "key": key,
+                    "path": path,
+                    "canonical_body": cbody,
+                    "status": status,
+                    "response": resp,
+                }
+                self._record_idem(idem)
+                lsn = self.store.enqueue_wal(
+                    "exploited", {"advisory_id": advisory_id, "day": body["day"], "idem": idem}
+                )
+        self.store.sync(lsn)
+        return status, resp
+
+    def handle_get_advisory(self, advisory_id: str, auth_headers: list[str]) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            caller = self._authenticate(auth_headers)
+            self._require_role(caller, {"ops"})
+            adv = self.advisories.get(advisory_id)
+            if adv is None:
+                raise not_found(f"unknown advisory_id: {advisory_id}")
+            resp = {"advisory": self._advisory_view(adv)}
+            lsn = self.store.current_lsn
+        self.store.sync(lsn)
+        return 200, resp
+
+    def handle_post_scan(
+        self, deployment_id: str, auth_headers: list[str], idem_headers: list[str], raw_body: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        path = f"/deployments/{deployment_id}/scans"
+        with self._lock:
+            caller = self._authenticate(auth_headers)
+            self._require_role(caller, {"scanner"})
+            if deployment_id not in self.deployments:
+                raise not_found(f"unknown deployment_id: {deployment_id}")
+            key = validate_idempotency_key(idem_headers)
+            parsed = parse_json_object(raw_body)
+            body = validate_scan(parsed)
+            cbody = canonical_json(body)
+
+            replay = self._check_idempotency(caller, key, path, cbody)
+            if replay is not None:
+                status, resp = replay
+                lsn = self.store.current_lsn
+            elif body["day"] < self.highest_accepted_day:
+                err = conflict("stale_time", f"day {body['day']} is earlier than highest accepted day {self.highest_accepted_day}")
+                status, resp, lsn = self._store_refusal_and_enqueue(caller, key, path, cbody, err)
+            else:
+                unknown = next(
+                    ((p["package"], p["version"]) for p in body["packages"] if (p["package"], p["version"]) not in self.releases),
+                    None,
+                )
+                if unknown is not None:
+                    err = conflict("unknown_release", f"unreleased package version: {unknown[0]} {unknown[1]}")
+                    status, resp, lsn = self._store_refusal_and_enqueue(caller, key, path, cbody, err)
+                else:
+                    resp = self._apply_scan(deployment_id, body)
+                    status = 200
+                    idem = {
+                        "caller_id": caller.caller_id,
+                        "key": key,
+                        "path": path,
+                        "canonical_body": cbody,
+                        "status": status,
+                        "response": resp,
+                    }
+                    self._record_idem(idem)
+                    lsn = self.store.enqueue_wal(
+                        "scan", {"deployment_id": deployment_id, "body": body, "idem": idem}
+                    )
+        self.store.sync(lsn)
+        return status, resp
+
+    def handle_get_deployment(self, deployment_id: str, auth_headers: list[str]) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            caller = self._authenticate(auth_headers)
+            self._require_role(caller, {"ops", "team"})
+            dep = self.deployments.get(deployment_id)
+            if dep is None:
+                raise not_found(f"unknown deployment_id: {deployment_id}")
+            if caller.kind == "team" and dep["team_id"] != caller.team_id:
+                raise not_found(f"unknown deployment_id: {deployment_id}")
+            resp = {"deployment": self._deployment_view(dep)}
+            lsn = self.store.current_lsn
+        self.store.sync(lsn)
+        return 200, resp
+
+    def handle_post_change(
+        self, deployment_id: str, auth_headers: list[str], idem_headers: list[str], raw_body: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        path = f"/deployments/{deployment_id}/changes"
+        with self._lock:
+            caller = self._authenticate(auth_headers)
+            self._require_role(caller, {"ops"})
+            if deployment_id not in self.deployments:
+                raise not_found(f"unknown deployment_id: {deployment_id}")
+            key = validate_idempotency_key(idem_headers)
+            parsed = parse_json_object(raw_body)
+            body = validate_change(parsed)
+            cbody = canonical_json(body)
+
+            replay = self._check_idempotency(caller, key, path, cbody)
+            if replay is not None:
+                status, resp = replay
+                lsn = self.store.current_lsn
+            elif body["day"] < self.highest_accepted_day:
+                err = conflict("stale_time", f"day {body['day']} is earlier than highest accepted day {self.highest_accepted_day}")
+                status, resp, lsn = self._store_refusal_and_enqueue(caller, key, path, cbody, err)
+            else:
+                resp = self._apply_change(deployment_id, body)
+                status = 200
+                idem = {
+                    "caller_id": caller.caller_id,
+                    "key": key,
+                    "path": path,
+                    "canonical_body": cbody,
+                    "status": status,
+                    "response": resp,
+                }
+                self._record_idem(idem)
+                lsn = self.store.enqueue_wal(
+                    "change", {"deployment_id": deployment_id, "body": body, "idem": idem}
+                )
+        self.store.sync(lsn)
+        return status, resp
+
+    def handle_get_exposures(
+        self, auth_headers: list[str], query_items: list[tuple[str, str]]
+    ) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            caller = self._authenticate(auth_headers)
+            self._require_role(caller, {"ops", "team"})
+            params = validate_exposures_query(query_items)
+            filter_dep = params["deployment_id"]
+            limit = params["limit"]
+            after = params["after"]
+
+            if filter_dep is not None:
+                dep = self.deployments.get(filter_dep)
+                if dep is None or (caller.kind == "team" and dep["team_id"] != caller.team_id):
+                    raise not_found(f"unknown deployment_id: {filter_dep}")
+                dep_ids = [filter_dep]
+            elif caller.kind == "team":
+                dep_ids = sorted(
+                    did for did, dep in self.deployments.items() if dep["team_id"] == caller.team_id
+                )
+            else:
+                dep_ids = sorted(self.deployments.keys())
+
+            rows: list[dict[str, Any]] = []
+            has_more = False
+            cur_day = self.highest_accepted_day
+
+            for dep_id in dep_ids:
+                if after is not None and dep_id < after[0]:
+                    continue
+                held = self.exposures_by_dep.get(dep_id)
+                if not held:
+                    continue
+                for aid in sorted(held.keys()):
+                    if after is not None and (dep_id, aid) <= after:
+                        continue
+                    if len(rows) >= limit:
+                        has_more = True
+                        break
+                    exp = held[aid]
+                    adv = self.advisories[aid]
+                    rows.append({
+                        "deployment_id": dep_id,
+                        "advisory_id": aid,
+                        "package": exp["package"],
+                        "version": exp["version"],
+                        "opened_day": exp["opened_day"],
+                        "fix_by": exp["fix_by"],
+                        "exploited": adv["exploited_day"] is not None,
+                        "overdue": cur_day > exp["fix_by"],
+                    })
+                if has_more:
+                    break
+
+            resp = {"exposures": rows, "has_more": has_more}
+            lsn = self.store.current_lsn
+        self.store.sync(lsn)
+        return 200, resp
+
+    def handle_post_plans(
+        self, auth_headers: list[str], idem_headers: list[str], raw_body: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            caller = self._authenticate(auth_headers)
+            self._require_role(caller, {"ops"})
+            key = validate_idempotency_key(idem_headers)
+            parsed = parse_json_object(raw_body)
+            body = validate_plan(parsed)
+            cbody = canonical_json(body)
+
+            replay = self._check_idempotency(caller, key, "/plans", cbody)
+            if replay is not None:
+                status, resp = replay
+                lsn = self.store.current_lsn
+            elif body["day"] < self.highest_accepted_day:
+                err = conflict("stale_time", f"day {body['day']} is earlier than highest accepted day {self.highest_accepted_day}")
+                status, resp, lsn = self._store_refusal_and_enqueue(caller, key, "/plans", cbody, err)
+            elif body["day"] in self.plans:
+                err = conflict("already_planned", f"a plan already exists for day {body['day']}")
+                status, resp, lsn = self._store_refusal_and_enqueue(caller, key, "/plans", cbody, err)
+            else:
+                upgrades = compute_plan(
+                    day=body["day"],
+                    slots=body["slots"],
+                    deployments=self.deployments,
+                    sorted_releases_by_pkg=self.sorted_releases_by_pkg,
+                    advisories=self.advisories,
+                    adv_by_pkg=self.adv_by_pkg,
+                    exposures_by_dep=self.exposures_by_dep,
+                    deps_by_pkg=self.deps_by_pkg,
+                )
+                plan_obj = {"day": body["day"], "slots": body["slots"], "upgrades": upgrades}
+                resp = self._apply_plan(plan_obj)
+                status = 201
+                idem = {
+                    "caller_id": caller.caller_id,
+                    "key": key,
+                    "path": "/plans",
+                    "canonical_body": cbody,
+                    "status": status,
+                    "response": resp,
+                }
+                self._record_idem(idem)
+                lsn = self.store.enqueue_wal("plan", {"plan": plan_obj, "idem": idem})
+        self.store.sync(lsn)
+        return status, resp
+
+    def handle_get_summary(self, auth_headers: list[str]) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            caller = self._authenticate(auth_headers)
+            self._require_role(caller, {"ops"})
+            cur_day = self.highest_accepted_day
+            open_count = 0
+            overdue_count = 0
+            exploited_count = 0
+            risk = 0
+            for dep_id, held in self.exposures_by_dep.items():
+                if not held:
+                    continue
+                crit = self.deployments[dep_id]["criticality"]
+                for aid, exp in held.items():
+                    adv = self.advisories[aid]
+                    open_count += 1
+                    is_overdue = cur_day > exp["fix_by"]
+                    is_exploited = adv["exploited_day"] is not None
+                    if is_overdue:
+                        overdue_count += 1
+                    if is_exploited:
+                        exploited_count += 1
+                    risk += exposure_weight(
+                        crit,
+                        adv["severity"],
+                        adv["exploited_day"] is not None and adv["exploited_day"] <= cur_day,
+                        is_overdue,
+                    )
+            resp = {
+                "day": cur_day,
+                "open_exposures": open_count,
+                "overdue": overdue_count,
+                "exploited_open": exploited_count,
+                "risk": risk,
+            }
+            lsn = self.store.current_lsn
+        self.store.sync(lsn)
+        return 200, resp
