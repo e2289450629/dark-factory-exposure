@@ -79,3 +79,9 @@ Expected output:
 - `stage-4/`: claims stage 4 on the shipped checks
 
 See [`FACTORY.md`](FACTORY.md) for the complete architecture, seat creation commands, design rationale, iteration lessons, and measured resource usage.
+
+---
+
+## License
+
+This repository and its submitted artifacts are released under the [MIT License](LICENSE).
